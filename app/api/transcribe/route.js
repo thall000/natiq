@@ -21,8 +21,13 @@ export async function POST(request) {
   const formData = await request.formData();
   const audio = formData.get("audio");
 
+  if (!(audio instanceof Blob) || audio.size === 0) {
+    return Response.json({ error: "No audio supplied" }, { status: 400 });
+  }
+  const type = audio.type || "";
+  const ext = type.includes("mp4") ? "mp4" : type.includes("ogg") ? "ogg" : type.includes("wav") ? "wav" : "webm";
   const upstreamForm = new FormData();
-  upstreamForm.append("file", audio, "recording.webm");
+  upstreamForm.append("file", audio, `recording.${ext}`);
   upstreamForm.append("model", "whisper-large-v3");
   upstreamForm.append("language", "de");
   upstreamForm.append("prompt", VOCABULARY_PROMPT);
