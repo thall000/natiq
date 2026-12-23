@@ -6,6 +6,7 @@
 
 import { getGroqApiKey, getGroqFeedbackModel } from "../../../lib/env";
 import { parseGroqError } from "../../../lib/groq";
+import { guardAiRequest } from "../../../lib/aiBudget";
 import { chatCompletionOptions, groqFailureCode } from "../../../lib/groqModel.mjs";
 
 // The JSON schema below (assessment + up to a handful of grammar/phrasing items +
@@ -59,6 +60,9 @@ export async function POST(request) {
   }
 
   const { transcript, scenarioPrompt } = await request.json();
+
+  const blocked = await guardAiRequest(request, "chat", "feedback");
+  if (blocked) return blocked;
 
   const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",

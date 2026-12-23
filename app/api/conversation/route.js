@@ -4,6 +4,7 @@
 
 import { getGroqApiKey, getGroqConversationModel } from "../../../lib/env";
 import { parseGroqError } from "../../../lib/groq";
+import { guardAiRequest } from "../../../lib/aiBudget";
 import { chatCompletionOptions, groqFailureCode } from "../../../lib/groqModel.mjs";
 
 // Conversation history grows every turn but Groq bills/rate-limits per request on the
@@ -45,6 +46,9 @@ export async function POST(request) {
   }
 
   const { scenarioPrompt, messages } = await request.json();
+
+  const blocked = await guardAiRequest(request, "chat", "conversation");
+  if (blocked) return blocked;
 
   const fullHistory =
     messages.length > 0

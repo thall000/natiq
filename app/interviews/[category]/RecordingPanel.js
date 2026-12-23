@@ -2,13 +2,12 @@
 
 import { useState, useRef, useCallback } from "react";
 import FeedbackDisplay from "../../components/FeedbackDisplay";
-import { fetchWithRateLimitRetry } from "../../../lib/clientApiError";
+import { fetchWithRateLimitRetry, quotaMessage } from "../../../lib/clientApiError";
 
 // Shown instead of a failure message when Groq's daily/rolling token limit is hit —
 // a calm, expected-to-recover state, not something broken. See lib/groq.js /
 // lib/clientApiError.js for how routes signal this distinctly from a real error.
-const RATE_LIMITED_MESSAGE =
-  "Gerade sind viele Übungen gleichzeitig aktiv — bitte versuchen Sie es in ein paar Minuten erneut.";
+
 
 const STATUS = {
   IDLE: "idle",
@@ -63,8 +62,14 @@ export default function RecordingPanel({ scenario, onAdvance, advanceLabel, onTr
           const body = new FormData();
           body.append("audio", blob, "recording.webm");
           const res = await fetch("/api/transcribe", { method: "POST", body });
-          if (!res.ok) throw new Error("Transcription request failed");
           const data = await res.json();
+          if (data?.error === "rate_limited") {
+            setErrorMessage(quotaMessage(data.reason));
+            setErrorIsInfo(true);
+            setStatus(STATUS.ERROR);
+            return;
+          }
+          if (!res.ok) throw new Error("Transcription request failed");
           setTranscript(data.transcript);
           setStatus(STATUS.RECORDED);
           onTranscriptReady?.(data.transcript);
@@ -105,7 +110,7 @@ export default function RecordingPanel({ scenario, onAdvance, advanceLabel, onTr
 
       if (!result.ok) {
         if (result.rateLimited) {
-          setErrorMessage(RATE_LIMITED_MESSAGE);
+          setErrorMessage(quotaMessage(result.reason));
           setErrorIsInfo(true);
         } else {
           setErrorMessage("Feedback konnte nicht geladen werden. Bitte versuchen Sie es erneut.");

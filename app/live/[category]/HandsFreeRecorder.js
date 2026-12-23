@@ -40,10 +40,11 @@ function audioFilename(type) {
 
 // The parent owns the microphone for the whole call. Each user turn gets one
 // recorder, one bounded transcription, and one automatic handover.
-export default function HandsFreeRecorder({ stream, audioContext, onTranscriptReady, micGatedRef }) {
+export default function HandsFreeRecorder({ stream, audioContext, onTranscriptReady, micGatedRef, onQuotaReached }) {
   const [status, setStatus] = useState(STATUS.INIT);
   const callbackRef = useRef(onTranscriptReady);
-  useEffect(() => { callbackRef.current = onTranscriptReady; }, [onTranscriptReady]);
+  const quotaCallbackRef = useRef(onQuotaReached);
+  useEffect(() => { callbackRef.current = onTranscriptReady; quotaCallbackRef.current = onQuotaReached; }, [onTranscriptReady, onQuotaReached]);
 
   const barRefs = useRef([]);
   const debugRmsRef = useRef(null);
@@ -121,8 +122,14 @@ export default function HandsFreeRecorder({ stream, audioContext, onTranscriptRe
         const body = new FormData();
         body.append("audio", blob, audioFilename(blob.type));
         const res = await fetch("/api/transcribe", { method: "POST", body, signal: abort.signal });
-        if (!res.ok) throw new Error("Transcription request failed");
         const data = await res.json();
+        if (!active || turnEpoch !== epoch) return;
+        if (data?.error === "rate_limited") {
+          cleanupCapture();
+          quotaCallbackRef.current?.(data.reason);
+          return;
+        }
+        if (!res.ok) throw new Error("Transcription request failed");
         if (!active || turnEpoch !== epoch) return;
         const transcript = typeof data.transcript === "string" ? data.transcript.trim() : "";
         if (!transcript) { restart(STATUS.NO_SPEECH); return; }

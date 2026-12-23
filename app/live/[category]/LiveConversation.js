@@ -4,13 +4,12 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { useSession } from "next-auth/react";
 import HandsFreeRecorder from "./HandsFreeRecorder";
 import FeedbackDisplay from "../../components/FeedbackDisplay";
-import { fetchWithRateLimitRetry } from "../../../lib/clientApiError";
+import { fetchWithRateLimitRetry, quotaMessage } from "../../../lib/clientApiError";
 
 // Shown instead of a failure message when Groq's daily/rolling token limit is hit —
 // a calm, expected-to-recover state, not something broken. See lib/groq.js /
 // lib/clientApiError.js for how routes signal this distinctly from a real error.
-const RATE_LIMITED_MESSAGE =
-  "Gerade sind viele Übungen gleichzeitig aktiv — bitte versuchen Sie es in ein paar Minuten erneut.";
+
 
 // Stable diagnostic labels make it possible to distinguish credentials, model
 // access and text generation without exposing API responses or secrets.
@@ -29,6 +28,7 @@ const PHASE = {
   AI_LOADING: "ai_loading",
   AI_SPEAKING: "ai_speaking",
   USER_TURN: "user_turn",
+  PAUSED: "paused",
   ENDING: "ending",
   ENDED: "ended",
 };
@@ -336,13 +336,14 @@ export default function LiveConversation({ scenarioPrompt, categoryId, scenarioT
 
         if (!result.ok) {
           if (result.rateLimited) {
-            setErrorMessage(RATE_LIMITED_MESSAGE);
+            setErrorMessage(quotaMessage(result.reason));
             setErrorIsInfo(true);
           } else {
             setErrorMessage(CUSTOMER_REPLY_ERRORS[result.error] ?? "KI-Kundenantwort fehlgeschlagen. (NQ-AI-UNKNOWN)");
             setErrorIsInfo(false);
           }
           if (history.length === 0) { releaseMic(); setPhase(PHASE.INTRO); }
+          else if (result.rateLimited) { releaseMic(); setPhase(PHASE.PAUSED); }
           else setPhase(PHASE.USER_TURN);
           return;
         }
@@ -407,7 +408,7 @@ export default function LiveConversation({ scenarioPrompt, categoryId, scenarioT
 
       if (!result.ok) {
         if (result.rateLimited) {
-          setErrorMessage(RATE_LIMITED_MESSAGE);
+          setErrorMessage(quotaMessage(result.reason));
           setErrorIsInfo(true);
         } else {
           setErrorMessage("Feedback konnte nicht geladen werden. Bitte versuchen Sie es erneut.");
@@ -518,6 +519,12 @@ export default function LiveConversation({ scenarioPrompt, categoryId, scenarioT
           audioContext={mic.audioContext}
           onTranscriptReady={handleUserTranscript}
           micGatedRef={micGatedRef}
+          onQuotaReached={(reason) => {
+            setErrorMessage(quotaMessage(reason));
+            setErrorIsInfo(true);
+            releaseMic();
+            setPhase(PHASE.PAUSED);
+          }}
         />
       )}
 
