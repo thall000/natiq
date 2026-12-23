@@ -1,5 +1,11 @@
 # Natiq
 
+> Test branch: live speech uses the device’s built-in German voice by default,
+> avoiding an external voice API. To restore the previous neural backends later,
+> explicitly set `NATIQ_ENABLE_NEURAL_TTS=true` and choose `TTS_MODE`.
+> Retired Groq Llama and Qwen 3.6 model IDs are mapped to the currently supported
+> Qwen 3.8 27B instruct model.
+
 Natiq is a spoken-German interview practice tool for people preparing for German-language
 customer service jobs — for example, telephone customer support roles at international
 companies, commonly hired for out of Egypt. It is an independent practice tool, not
