@@ -2,13 +2,14 @@
 // conversation. Separate from app/api/feedback/route.js (which grades a single answer)
 // so that route stays untouched, but reuses the same rubric/JSON schema.
 //
-// TEMPORARY: using Groq's free-tier Llama 3.3 here too, for the same reason as
+// TEMPORARY: using Groq's free-tier hosted model here too, for the same reason as
 // app/api/feedback/route.js — avoiding Anthropic API costs while testing/designing.
 // Swapping back to Claude for better feedback quality later is an isolated change,
 // just this fetch call.
 
 import { getGroqApiKey, getGroqFeedbackModel } from "../../../lib/env";
 import { parseGroqError } from "../../../lib/groq";
+import { chatCompletionOptions, groqFailureCode } from "../../../lib/groqModel.mjs";
 
 // The JSON schema below (score + assessment + up to a handful of grammar/phrasing
 // items + contentIdeas + modelAnswer) realistically runs a few hundred tokens; this
@@ -79,7 +80,7 @@ export async function POST(request) {
   try {
     groqApiKey = getGroqApiKey();
   } catch (err) {
-    return Response.json({ error: err.message }, { status: 500 });
+    return Response.json({ error: "groq_not_configured" }, { status: 500 });
   }
 
   const { scenarioPrompt, messages } = await request.json();
@@ -91,8 +92,7 @@ export async function POST(request) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      model: getGroqFeedbackModel(),
-      max_tokens: MAX_FEEDBACK_TOKENS,
+      ...chatCompletionOptions(getGroqFeedbackModel(), MAX_FEEDBACK_TOKENS),
       response_format: { type: "json_object" },
       messages: [
         { role: "system", content: SYSTEM_PROMPT },
@@ -115,10 +115,7 @@ export async function POST(request) {
         { status: 429 }
       );
     }
-    return Response.json(
-      { error: "Conversation feedback failed", details: groqError.rawText },
-      { status: 502 }
-    );
+    return Response.json({ error: groqFailureCode(res.status, groqError.code) }, { status: 502 });
   }
 
   const data = await res.json();

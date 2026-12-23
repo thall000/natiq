@@ -12,6 +12,18 @@ import { fetchWithRateLimitRetry } from "../../../lib/clientApiError";
 const RATE_LIMITED_MESSAGE =
   "Gerade sind viele Übungen gleichzeitig aktiv — bitte versuchen Sie es in ein paar Minuten erneut.";
 
+// Stable diagnostic labels make it possible to distinguish credentials, model
+// access and text generation without exposing API responses or secrets.
+const CUSTOMER_REPLY_ERRORS = {
+  groq_not_configured: "KI-Dienst nicht konfiguriert. (NQ-AI-CONFIG)",
+  groq_auth: "KI-Anmeldung fehlgeschlagen. (NQ-AI-AUTH)",
+  groq_access: "Kein Zugriff auf das KI-Modell. (NQ-AI-ACCESS)",
+  groq_model: "Das KI-Modell ist nicht verfügbar. (NQ-AI-MODEL)",
+  groq_network: "KI-Dienst nicht erreichbar. (NQ-AI-NETWORK)",
+  groq_empty_reply: "KI hat keine Antwort erzeugt. (NQ-AI-EMPTY)",
+  groq_reply: "KI konnte keine Kundenantwort erzeugen. (NQ-AI-REPLY)",
+};
+
 const PHASE = {
   INTRO: "intro",
   AI_LOADING: "ai_loading",
@@ -327,10 +339,11 @@ export default function LiveConversation({ scenarioPrompt, categoryId, scenarioT
             setErrorMessage(RATE_LIMITED_MESSAGE);
             setErrorIsInfo(true);
           } else {
-            setErrorMessage("Der Kunde konnte nicht antworten. Bitte versuchen Sie es erneut.");
+            setErrorMessage(CUSTOMER_REPLY_ERRORS[result.error] ?? "KI-Kundenantwort fehlgeschlagen. (NQ-AI-UNKNOWN)");
             setErrorIsInfo(false);
           }
-          setPhase(PHASE.USER_TURN);
+          if (history.length === 0) { releaseMic(); setPhase(PHASE.INTRO); }
+          else setPhase(PHASE.USER_TURN);
           return;
         }
 
@@ -348,12 +361,13 @@ export default function LiveConversation({ scenarioPrompt, categoryId, scenarioT
         );
       } catch (err) {
         if (endedRef.current) return;
-        setErrorMessage("Der Kunde konnte nicht antworten. Bitte versuchen Sie es erneut.");
+        setErrorMessage("KI-Kundenantwort fehlgeschlagen. (NQ-AI-NETWORK)");
         setErrorIsInfo(false);
-        setPhase(PHASE.USER_TURN);
+        if (history.length === 0) { releaseMic(); setPhase(PHASE.INTRO); }
+        else setPhase(PHASE.USER_TURN);
       }
     },
-    [scenarioPrompt, speak]
+    [scenarioPrompt, speak, releaseMic]
   );
 
   const handleStart = async () => {

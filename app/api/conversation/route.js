@@ -4,6 +4,7 @@
 
 import { getGroqApiKey, getGroqConversationModel } from "../../../lib/env";
 import { parseGroqError } from "../../../lib/groq";
+import { chatCompletionOptions, groqFailureCode } from "../../../lib/groqModel.mjs";
 
 // Conversation history grows every turn but Groq bills/rate-limits per request on the
 // FULL messages array sent each time — without a cap, a long conversation resends its
@@ -40,7 +41,7 @@ export async function POST(request) {
   try {
     groqApiKey = getGroqApiKey();
   } catch (err) {
-    return Response.json({ error: err.message }, { status: 500 });
+    return Response.json({ error: "groq_not_configured" }, { status: 500 });
   }
 
   const { scenarioPrompt, messages } = await request.json();
@@ -51,18 +52,23 @@ export async function POST(request) {
       : [{ role: "user", content: "(Das Gespräch beginnt jetzt. Bitte eröffne es als der Kunde.)" }];
   const history = fullHistory.slice(-MAX_HISTORY_MESSAGES);
 
-  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+  let res;
+  try {
+    res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    signal: AbortSignal.timeout(20000),
     method: "POST",
     headers: {
       Authorization: `Bearer ${groqApiKey}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      model: getGroqConversationModel(),
-      max_tokens: MAX_REPLY_TOKENS,
+      ...chatCompletionOptions(getGroqConversationModel(), MAX_REPLY_TOKENS),
       messages: [{ role: "system", content: buildSystemPrompt(scenarioPrompt) }, ...history],
     }),
-  });
+    });
+  } catch {
+    return Response.json({ error: "groq_network" }, { status: 503 });
+  }
 
   if (!res.ok) {
     const groqError = await parseGroqError(res);
@@ -72,14 +78,14 @@ export async function POST(request) {
         { status: 429 }
       );
     }
-    return Response.json(
-      { error: "Conversation turn failed", details: groqError.rawText },
-      { status: 502 }
-    );
+    const error = groqFailureCode(res.status, groqError.code);
+    console.warn("[Groq conversation]", res.status, groqError.code || "unknown");
+    return Response.json({ error }, { status: 502 });
   }
 
   const data = await res.json();
-  const line = data.choices[0].message.content.trim();
+  const line = data.choices?.[0]?.message?.content?.trim();
+  if (!line) return Response.json({ error: "groq_empty_reply" }, { status: 502 });
 
   return Response.json({ line });
 }
