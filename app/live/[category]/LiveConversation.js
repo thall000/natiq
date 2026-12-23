@@ -34,91 +34,126 @@ const devWarn = isDev ? (...args) => console.error(...args) : () => {};
 // 'ended' event fires.
 const VAD_GATE_TAIL_MS = 300;
 
-// Keeps the punctuation attached to each sentence; a trailing fragment with no
-// sentence-ending punctuation is kept as its own entry.
-function splitIntoSentences(text) {
-  const trimmed = text.trim();
-  if (!trimmed) return [];
-  const matches = trimmed.match(/[^.!?]+[.!?]+(?=\s|$)|[^.!?]+$/g);
-  return matches ? matches.map((s) => s.trim()).filter(Boolean) : [trimmed];
-}
+// Mobile browsers can reject HTMLAudioElement.play() after an asynchronous API
+// call. Use the AudioContext unlocked by the user's original Start gesture,
+// and bound every asynchronous stage so the microphone cannot remain gated.
+const SYNTHESIS_TIMEOUT_MS = 15000;
+const DECODE_TIMEOUT_MS = 5000;
+const MAX_PLAYBACK_MS = 45000;
 
-async function synthesizeSentence(text) {
-  const res = await fetch("/api/speak", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text }),
+function bounded(promise, ms, signal) {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => finish(reject, new Error("Audio timeout")), ms);
+    const abort = () => finish(reject, new Error("Audio cancelled"));
+    function finish(callback, result) {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", abort);
+      callback(result);
+    }
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    Promise.resolve(promise).then(
+      value => finish(resolve, value),
+      error => finish(reject, error)
+    );
   });
-  if (!res.ok) throw new Error("Speech synthesis request failed");
-  const audioBlob = await res.blob();
-  return URL.createObjectURL(audioBlob);
 }
 
-// Voice list loads asynchronously in some browsers (Chrome fires "voiceschanged" after an
-// initial empty getVoices() call) — wait for it once, bounded, rather than risk silently
-// missing an available German voice on the very first utterance of a session.
-function pickGermanVoice(synth) {
-  return new Promise((resolve) => {
-    const fromList = (voices) => voices.find((v) => v.lang?.toLowerCase().startsWith("de")) || null;
-    const existing = synth.getVoices();
-    if (existing.length > 0) {
-      resolve(fromList(existing));
+async function synthesizeReply(text, signal) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
+  const timeout = setTimeout(cancel, SYNTHESIS_TIMEOUT_MS);
+  try {
+    const res = await fetch("/api/speak", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error("Speech synthesis request failed");
+    const buffer = await res.arrayBuffer();
+    if (!buffer.byteLength) throw new Error("Empty speech audio");
+    return buffer;
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
+async function playBuffer(context, bytes, signal, onAudioStart) {
+  if (!context || signal.aborted) throw new Error("Audio context unavailable");
+  if (context.state !== "running") await bounded(context.resume(), 2500, signal);
+  const decoded = await bounded(context.decodeAudioData(bytes), DECODE_TIMEOUT_MS, signal);
+  if (!decoded.duration || signal.aborted) throw new Error("Empty or cancelled speech");
+  return new Promise((resolve, reject) => {
+    const source = context.createBufferSource();
+    source.buffer = decoded;
+    source.connect(context.destination);
+    let settled = false;
+    const timeout = setTimeout(() => finish(false), Math.min(MAX_PLAYBACK_MS, decoded.duration * 1000 + 3000));
+    const abort = () => finish(false);
+    function finish(ok) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", abort);
+      source.onended = null;
+      try { source.stop(); } catch {}
+      source.disconnect();
+      if (ok) resolve();
+      else reject(new Error("Customer audio interrupted or timed out"));
+    }
+    source.onended = () => finish(true);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) { abort(); return; }
+    try {
+      source.start();
+      onAudioStart();
+    } catch { finish(false); }
+  });
+}
+
+function speakBrowser(text, signal, onAudioStart) {
+  return new Promise((resolve, reject) => {
+    const synth = window.speechSynthesis;
+    if (!synth || !window.SpeechSynthesisUtterance || signal.aborted) {
+      reject(new Error("Browser speech unavailable"));
       return;
     }
-    const timer = setTimeout(() => resolve(fromList(synth.getVoices())), 300);
-    synth.onvoiceschanged = () => {
-      clearTimeout(timer);
-      resolve(fromList(synth.getVoices()));
-    };
-  });
-}
-
-// Used when ttsMode is "browser" — either forced explicitly, or as a runtime fallback when
-// "edge" (Vercel's default TTS backend) fails entirely for a turn. window.speechSynthesis
-// has no network/synthesis delay, so sentences are simply spoken one after another — no
-// need for the fetch-ahead-of-playback pipeline the server-side modes use. Mirrors speak()'s
-// onAudioStart/onDone contract so requestNextLine doesn't need to know which backend is
-// active.
-function speakBrowser(synth, text, onAudioStart, onDone) {
-  const sentences = splitIntoSentences(text);
-  if (sentences.length === 0) {
-    onDone();
-    return () => {};
-  }
-
-  let cancelled = false;
-
-  (async () => {
-    const voice = await pickGermanVoice(synth);
-    if (cancelled) return;
-
-    let audioStartFired = false;
-    const speakNext = (i) => {
-      if (cancelled) return;
-      if (i >= sentences.length) {
-        onDone();
-        return;
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = "de-DE";
+    const voice = synth.getVoices().find(v => v.lang?.toLowerCase().startsWith("de"));
+    if (voice) utterance.voice = voice;
+    let settled = false;
+    const timeout = setTimeout(() => finish(false), 12000);
+    let playbackTimeout;
+    const abort = () => finish(false);
+    function finish(ok) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      clearTimeout(playbackTimeout);
+      signal.removeEventListener("abort", abort);
+      utterance.onstart = utterance.onend = utterance.onerror = null;
+      if (ok) resolve();
+      else {
+        synth.cancel();
+        reject(new Error("Browser speech failed"));
       }
-      const utterance = new SpeechSynthesisUtterance(sentences[i]);
-      utterance.lang = "de-DE";
-      if (voice) utterance.voice = voice;
-      utterance.onstart = () => {
-        if (!audioStartFired) {
-          audioStartFired = true;
-          onAudioStart();
-        }
-      };
-      utterance.onend = () => speakNext(i + 1);
-      utterance.onerror = () => speakNext(i + 1);
-      synth.speak(utterance);
+    }
+    utterance.onstart = () => {
+      clearTimeout(timeout);
+      playbackTimeout = setTimeout(() => finish(false), MAX_PLAYBACK_MS);
+      onAudioStart();
     };
-    speakNext(0);
-  })();
-
-  return () => {
-    cancelled = true;
-    synth.cancel();
-  };
+    utterance.onend = () => finish(true);
+    utterance.onerror = () => finish(false);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) { abort(); return; }
+    try { synth.speak(utterance); } catch { finish(false); }
+  });
 }
 
 export default function LiveConversation({ scenarioPrompt, categoryId, scenarioTitle, ttsMode }) {
@@ -130,7 +165,6 @@ export default function LiveConversation({ scenarioPrompt, categoryId, scenarioT
   const [errorIsInfo, setErrorIsInfo] = useState(false);
   const [audioStarted, setAudioStarted] = useState(false);
   const endedRef = useRef(false);
-  const audioRef = useRef(null);
   const cancelPlaybackRef = useRef(null);
 
   // VAD gate: true while the AI's audio is playing (from the moment speak() is
@@ -159,14 +193,30 @@ export default function LiveConversation({ scenarioPrompt, categoryId, scenarioT
     }
     if (!micReadyPromiseRef.current) {
       micReadyPromiseRef.current = (async () => {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        });
+        // Unlock playback while the click still has user activation, before
+        // permission prompts or network requests can consume it.
         const audioContext = new (window.AudioContext || window.webkitAudioContext)();
-        const value = { stream, audioContext };
-        micRef.current = value;
-        setMic(value);
-        devLog("[leak-check] Conversation mic ready: 1 AudioContext + 1 getUserMedia stream created for the whole conversation");
+        const resume = audioContext.resume().catch(() => {});
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          });
+          // Some browsers keep resume pending; don't hang the Start button.
+          await Promise.race([resume, new Promise(resolve => setTimeout(resolve, 1500))]);
+          if (endedRef.current) {
+            stream.getTracks().forEach(track => track.stop());
+            await audioContext.close();
+            return;
+          }
+          const value = { stream, audioContext };
+          micRef.current = value;
+          setMic(value);
+          devLog("[leak-check] Conversation mic and playback ready");
+        } catch (error) {
+          audioContext.close().catch(() => {});
+          micReadyPromiseRef.current = null;
+          throw error;
+        }
       })();
     }
     return micReadyPromiseRef.current;
@@ -192,8 +242,8 @@ export default function LiveConversation({ scenarioPrompt, categoryId, scenarioT
 
   const stopSpeaking = useCallback(() => {
     cancelPlaybackRef.current?.();
-    audioRef.current?.pause();
-    audioRef.current = null;
+    cancelPlaybackRef.current = null;
+    micGatedRef.current = false;
   }, []);
 
   useEffect(() => {
@@ -204,136 +254,55 @@ export default function LiveConversation({ scenarioPrompt, categoryId, scenarioT
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stopSpeaking]);
 
-  // "piper" and "edge" both go through /api/speak and share this fetch-ahead pipeline
-  // (sentence 1 plays as soon as its audio is ready, while sentence 2 is already
-  // synthesizing in the background, and so on — identical from here on regardless of which
-  // server-side backend produced the audio). "browser" bypasses this pipeline entirely (see
-  // speakBrowser() below). onDone only fires once the final sentence's audio has finished,
-  // or — if every sentence's synthesis failed while ttsMode is "edge" — after falling back
-  // to speakBrowser() for the whole reply.
+  // The customer gets one audio request per reply. Keep the microphone
+  // gated until real playback ends, or both synthesis paths fail safely.
   const speak = useCallback(async (text, onAudioStart, onDone) => {
-    // Close the VAD gate for the whole multi-sentence sequence, not just individual
-    // clips: from here (before any synthesis/playback attempt) until
-    // VAD_GATE_TAIL_MS after the last sentence's audio truly finishes. This is what
-    // stops HandsFreeRecorder from calibrating against, or recording, the AI's own
-    // voice — see micGatedRef above.
     micGatedRef.current = true;
-    devLog(`[vad-gate] closed at t=${performance.now().toFixed(0)}ms`);
-
-    // Every exit path from speak() must release the gate exactly once. Paths where
-    // real audio might have played wait out the tail first; paths where nothing was
-    // ever going to play (no synth available, no sentences) release immediately.
-    const finishSpeaking = async () => {
-      await new Promise((resolve) => setTimeout(resolve, VAD_GATE_TAIL_MS));
-      micGatedRef.current = false;
-      devLog(`[vad-gate] opened at t=${performance.now().toFixed(0)}ms`);
-      onDone();
-    };
-    const finishSpeakingImmediately = () => {
-      micGatedRef.current = false;
-      devLog(`[vad-gate] opened at t=${performance.now().toFixed(0)}ms (nothing played)`);
-      onDone();
-    };
-
-    if (ttsMode === "browser") {
-      const synth = typeof window !== "undefined" ? window.speechSynthesis : null;
-      if (!synth) {
-        setErrorMessage("Der Kunde konnte nicht vorgelesen werden.");
-        finishSpeakingImmediately();
-        return;
-      }
-      devLog("[speak-check] speak() using browser speechSynthesis");
-      cancelPlaybackRef.current = speakBrowser(synth, text, onAudioStart, () => finishSpeaking());
-      return;
-    }
-
-    const sentences = splitIntoSentences(text);
-    devLog(`[speak-check] speak() called with ${sentences.length} sentence(s):`, sentences);
-    if (sentences.length === 0) {
-      finishSpeakingImmediately();
-      return;
-    }
-
-    let cancelled = false;
-    let audioStartFired = false;
-    let playedAny = false;
-    let currentlyPlayingIndex = null; // [speak-check] tracks whether a prior clip is still active
-    const audioUrlPromises = new Array(sentences.length);
-
-    for (let i = 0; i < sentences.length && !cancelled; i++) {
-      if (!audioUrlPromises[i]) {
-        audioUrlPromises[i] = synthesizeSentence(sentences[i]);
-      }
-      if (i + 1 < sentences.length && !audioUrlPromises[i + 1]) {
-        audioUrlPromises[i + 1] = synthesizeSentence(sentences[i + 1]);
-      }
-
-      let audioUrl;
-      try {
-        audioUrl = await audioUrlPromises[i];
-      } catch (err) {
-        console.error(`[speak] Synthesis failed for sentence ${i + 1}/${sentences.length}: ${err.message}`);
-        continue;
-      }
-      if (cancelled) {
-        URL.revokeObjectURL(audioUrl);
-        break;
-      }
-
-      playedAny = true;
-      await new Promise((resolve) => {
-        const audio = new Audio(audioUrl);
-        audioRef.current = audio;
-
-        const finish = (eventName) => {
-          devLog(
-            `[speak-check] sentence ${i + 1}/${sentences.length} ${eventName} at t=${performance.now().toFixed(0)}ms`
-          );
-          if (currentlyPlayingIndex === i) currentlyPlayingIndex = null;
-          URL.revokeObjectURL(audioUrl);
-          cancelPlaybackRef.current = null;
-          resolve();
-        };
-        cancelPlaybackRef.current = () => {
-          cancelled = true;
-          finish("cancelled");
-        };
-        audio.onplaying = () => {
-          devLog(
-            `[speak-check] sentence ${i + 1}/${sentences.length} onplaying at t=${performance.now().toFixed(0)}ms`
-          );
-          if (!audioStartFired) {
-            audioStartFired = true;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const cancel = () => controller.abort();
+    cancelPlaybackRef.current = cancel;
+    try {
+      if (typeof text !== "string" || !text.trim()) throw new Error("Empty customer reply");
+      if (ttsMode === "browser") {
+        await speakBrowser(text, signal, onAudioStart);
+      } else {
+        let started = false;
+        try {
+          const bytes = await synthesizeReply(text, signal);
+          await playBuffer(micRef.current?.audioContext, bytes, signal, () => {
+            started = true;
             onAudioStart();
+          });
+        } catch (err) {
+          if (signal.aborted) return;
+          devWarn("[speak] Neural voice playback failed:", err.message);
+          // Once any actual audio has started, don't repeat the entire reply.
+          // Otherwise the browser voice is a free rescue path.
+          if (started) throw err;
+          await speakBrowser(text, signal, onAudioStart);
+          if (!signal.aborted) {
+            setErrorMessage("Die natürliche Stimme war nicht verfügbar. Die Geräte-Stimme wurde verwendet.");
+            setErrorIsInfo(true);
           }
-        };
-        audio.onended = () => finish("onended");
-        audio.onerror = () => finish("onerror");
-
-        if (currentlyPlayingIndex !== null) {
-          devWarn(
-            `[speak-check] OVERLAP DETECTED: about to play() sentence ${i + 1} while sentence ` +
-              `${currentlyPlayingIndex + 1} has not fired onended/onerror yet`
-          );
         }
-        currentlyPlayingIndex = i;
-        devLog(
-          `[speak-check] sentence ${i + 1}/${sentences.length} play() called at t=${performance.now().toFixed(0)}ms`
-        );
-        audio.play().catch(() => finish("play-error"));
-      });
-    }
-
-    if (!playedAny) {
-      const synth = typeof window !== "undefined" ? window.speechSynthesis : null;
-      if (ttsMode === "edge" && synth) {
-        devWarn("[speak-check] Edge TTS failed entirely for this turn; falling back to browser speechSynthesis.");
-        cancelPlaybackRef.current = speakBrowser(synth, text, onAudioStart, () => finishSpeaking());
-        return;
       }
-      setErrorMessage("Der Kunde konnte nicht vorgelesen werden.");
+    } catch (err) {
+      if (!signal.aborted) {
+        devWarn("[speak] Customer audio unavailable:", err.message);
+        setErrorMessage("Die Sprachausgabe ist gerade nicht verfügbar. Lesen Sie die Antwort und sprechen Sie weiter.");
+        setErrorIsInfo(true);
+      }
+    } finally {
+      if (!signal.aborted) {
+        await new Promise(resolve => setTimeout(resolve, VAD_GATE_TAIL_MS));
+        if (!signal.aborted) {
+          micGatedRef.current = false;
+          if (cancelPlaybackRef.current === cancel) cancelPlaybackRef.current = null;
+          onDone();
+        }
+      }
     }
-    finishSpeaking();
   }, [ttsMode]);
 
   const requestNextLine = useCallback(
