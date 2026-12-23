@@ -1,5 +1,6 @@
 import { getGroqApiKey } from "../../../lib/env";
 import { parseGroqError } from "../../../lib/groq";
+import { guardAiRequest } from "../../../lib/aiBudget";
 
 export const maxDuration = 30;
 
@@ -24,6 +25,11 @@ export async function POST(request) {
   if (!(audio instanceof Blob) || audio.size === 0) {
     return Response.json({ error: "No audio supplied" }, { status: 400 });
   }
+  if (audio.size > 4 * 1024 * 1024) {
+    return Response.json({ error: "audio_too_large" }, { status: 413 });
+  }
+  const blocked = await guardAiRequest(request, "audio", "transcribe");
+  if (blocked) return blocked;
   const type = audio.type || "";
   const ext = type.includes("mp4") ? "mp4" : type.includes("ogg") ? "ogg" : type.includes("wav") ? "wav" : "webm";
   const upstreamForm = new FormData();

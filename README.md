@@ -213,3 +213,15 @@ in Turso — see `.env.local` requirements above; no local database file is need
 See `PROJECT_CONTEXT.md` for a detailed technical breakdown of the architecture, every
 route, key components, known limitations, and the current state of each feature — written
 so another engineer or AI tool can pick up full context quickly.
+
+### Free-tier budget guard (test branch)
+
+Natiq reserves a request slot in the existing Turso database before calling Groq.
+The conservative rolling limits are 80 chat calls and 80 transcriptions per 24 hours,
+8 per minute in each pool, and 40 per visitor per pool per day. At most 65 daily
+chat calls are customer dialogue, preserving 15 slots for feedback. This does not
+add paid services or store audio, transcripts or raw addresses in the quota table.
+It pauses AI features when the guard or provider limits are reached; the static
+questions and vocabulary remain available. Provider token/audio limits and shared
+account usage can still impose lower ceilings. Keep Groq, Vercel, and Turso on
+free plans with overages disabled; these app limits do not change account billing.
